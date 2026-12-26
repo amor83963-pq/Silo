@@ -1,0 +1,146 @@
+name: Build Fractal APK with CPU Core Affinity
+
+# Clones the original Fractal repository with all submodules, applies patches/cpu-core-affinity.patch from this
+# repository, and builds the arm64 APK. The APK is uploaded as a workflow artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: Original Fractal repository to build
+        required: false
+        default: "https://github.com/dfdx047/Fractal.git"
+        type: string
+      source_ref:
+        description: Branch, tag or commit of the original repository. Use the commit the patch was made from if upstream has changed
+        required: false
+        default: "main"
+        type: string
+
+permissions:
+  contents: read
+  packages: write # vcpkg binary cache on GitHub Packages (same as the upstream deploy workflow)
+
+env:
+  SOURCE_REPO: ${{ inputs.source_repo }}
+  SOURCE_REF: ${{ inputs.source_ref }}
+  PATCH_FILE: ${{ github.workspace }}/patches/cpu-core-affinity.patch
+  VCPKG_ROOT: ${{ github.workspace }}/Fractal/dependencies/vcpkg
+  VCPKG_BINARY_SOURCES: "clear;nuget,GitHub,readwrite"
+  VCPKG_FORCE_DOWNLOADED_BINARIES: true
+
+jobs:
+  build:
+    name: Build APK with CPU Core Affinity
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout this repository (provides the patch)
+        uses: actions/checkout@v4
+
+      - name: Verify the patch file exists
+        run: |
+          test -f "$PATCH_FILE" || { echo "::error::patches/cpu-core-affinity.patch is missing from this repository"; exit 1; }
+          echo "Patch: $PATCH_FILE"
+
+      - name: Clone the original Fractal repository with submodules
+        run: |
+          # --recursive also clones the submodules. Submodules marked "shallow = true" in .gitmodules are cloned shallow
+          git clone --recursive "$SOURCE_REPO" Fractal
+          git -C Fractal checkout "$SOURCE_REF"
+          # brings every submodule to the commit recorded by the checked-out revision (idempotent after clone)
+          git -C Fractal submodule sync --recursive
+          git -C Fractal submodule update --init --recursive --jobs 4
+          echo "Checked out: $(git -C Fractal log -1 --format='%H %s')"
+
+      - name: Verify that every submodule is populated
+        run: |
+          cd Fractal
+          count=0
+          missing=0
+          while read -r name path; do
+            count=$((count + 1))
+            if [ -z "$(ls -A "$path" 2>/dev/null)" ]; then
+              echo "::error::submodule '$name' at '$path' is empty"
+              missing=$((missing + 1))
+            fi
+          done < <(git config --file .gitmodules --get-regexp '^submodule\..*\.path$')
+          echo "Submodules declared in .gitmodules: $count, empty: $missing"
+          test "$count" -gt 0 && test "$missing" -eq 0
+          git submodule status --recursive
+
+      - name: Apply the CPU Core Affinity patch
+        run: |
+          cd Fractal
+          git apply --check "$PATCH_FILE" || {
+            echo "::error::the patch does not apply to $SOURCE_REF. Set source_ref to the commit the patch was made from"
+            exit 1
+          }
+          git apply "$PATCH_FILE"
+          git diff --stat
+
+      - name: Install system dependencies
+        run: |
+          sudo apt update -qq
+          sudo apt install -y gettext mono-complete
+
+      - name: Bootstrap vcpkg
+        run: |
+          cd Fractal
+          bash ./dependencies/vcpkg/bootstrap-vcpkg.sh
+
+      - name: Configure the vcpkg binary cache
+        # optional: without it vcpkg builds every dependency from source, which is much slower
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          cd Fractal
+          NUGET_EXE=$(./dependencies/vcpkg/vcpkg fetch nuget | tail -n 1)
+          mono "$NUGET_EXE" sources add \
+            -source "https://nuget.pkg.github.com/${OWNER}/index.json" \
+            -storepasswordincleartext \
+            -name "GitHub" \
+            -username "${OWNER}" \
+            -password "${GH_TOKEN}"
+
+      - name: Build the APK
+        env:
+          ANDROID_STORE_FILE_BASE64: ${{ secrets.ANDROID_STORE_FILE_BASE64 }}
+          ANDROID_KEY_STORE_PASSWORD: ${{ secrets.ANDROID_KEY_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          export JAVA_HOME=$JAVA_HOME_21_X64
+          cd Fractal/src/android
+
+          # without release secrets the release build is signed with the debug key, so the APK can still be installed
+          if [[ -n "$ANDROID_STORE_FILE_BASE64" ]]; then
+            base64 --decode <<< "${ANDROID_STORE_FILE_BASE64}" > store.jks
+            export ANDROID_STORE_FILE=$(pwd)/store.jks
+            echo "Android signing store file has been set up."
+          else
+            echo "No Android signing store file provided. The APK is signed with the debug key."
+          fi
+
+          chmod +x ./gradlew
+          ./gradlew assembleRelease
+
+      - name: Collect the APK
+        run: |
+          mkdir -p out
+          found=0
+          for apk in Fractal/src/android/app/build/outputs/apk/*/*.apk; do
+            [ -e "$apk" ] || continue
+            cp "$apk" "out/Fractal-cpu-affinity-$(basename "$apk")"
+            found=$((found + 1))
+          done
+          test "$found" -gt 0 || { echo "::error::no APK was produced"; exit 1; }
+          ls -lh out
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fractal-cpu-core-affinity
+          path: out/*.apk
+          if-no-files-found: error
